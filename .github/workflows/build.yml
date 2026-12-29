@@ -1,0 +1,227 @@
+# Builds a patched Artemis (Moonlight) APK for onn and other Amlogic TV boxes.
+# Artemis is GPL-3.0: https://github.com/ClassicOldSong/moonlight-android
+# HEVC fix by JustinZeus, from Artemis pull request 603.
+name: Build Artemis onn
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Get Artemis source
+        run: |
+          git clone https://github.com/ClassicOldSong/moonlight-android src
+          cd src
+          git checkout c5cf27f4dc822db0e863c4691e7a70c74bea977a
+          git submodule update --init --recursive
+
+      - name: Apply onn changes
+        working-directory: src
+        run: |
+          cat > ../onn.patch <<'END_OF_PATCH'
+          diff --git a/app/build.gradle b/app/build.gradle
+          index 3a3494f..f284e4e 100644
+          --- a/app/build.gradle
+          +++ b/app/build.gradle
+          @@ -11,7 +11,7 @@ android {
+                   minSdk 21
+                   targetSdk 34
+           
+          -        versionName "20.2.6"
+          +        versionName "20.2.6-onn1"
+                   versionCode = 57
+           
+                   // Generate native debug symbols to allow Google Play to symbolicate our native crashes
+          @@ -134,10 +134,11 @@ android {
+                       // is to please change the applicationId before you publish.
+                       //
+                       // TL;DR: Leave the following line alone!
+          -            applicationIdSuffix ".noir"
+          -            resValue "string", "app_label", "Artemis"
+          -            resValue "string", "app_label_root", "Artemis (Root)"
+          -            resValue "string", "app_label_game", "Artemis (Game)"
+          +            applicationIdSuffix ".onnfork"
+          +            signingConfig signingConfigs.debug
+          +            resValue "string", "app_label", "Artemis onn"
+          +            resValue "string", "app_label_root", "Artemis onn"
+          +            resValue "string", "app_label_game", "Artemis onn"
+           
+                       minifyEnabled true
+                       proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+          diff --git a/app/src/main/java/com/limelight/ArtemisApplication.java b/app/src/main/java/com/limelight/ArtemisApplication.java
+          index 81d8996..9097414 100644
+          --- a/app/src/main/java/com/limelight/ArtemisApplication.java
+          +++ b/app/src/main/java/com/limelight/ArtemisApplication.java
+          @@ -3,12 +3,16 @@ package com.limelight;
+           import android.app.Application;
+           import android.widget.Toast;
+           
+          +import androidx.preference.PreferenceManager;
+          +
+          +import com.limelight.preferences.TvDefaults;
+           import com.limelight.profiles.ProfilesManager;
+           
+           public class ArtemisApplication extends Application {
+               @Override
+               public void onCreate() {
+                   super.onCreate();
+          +        TvDefaults.applyOnce(this, PreferenceManager.getDefaultSharedPreferences(this));
+                   ProfilesManager profilesManager = ProfilesManager.getInstance();
+                   if (!profilesManager.load(this)) {
+                       Toast.makeText(this, R.string.profile_manager_failed_to_load, Toast.LENGTH_LONG).show();
+          diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java b/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java
+          index 9af8048..9d95842 100755
+          --- a/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java
+          +++ b/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java
+          @@ -48,6 +48,8 @@ public class MediaCodecHelper {
+               private static final List<String> amlogicDecoderPrefixes;
+               private static final List<String> knownVendorLowLatencyOptions;
+           
+          +    private static final String AMLOGIC_C2_HEVC_DECODER_PREFIX = "c2.amlogic.hevc";
+          +
+               public static final boolean SHOULD_BYPASS_SOFTWARE_BLOCK =
+                       Build.HARDWARE.equals("ranchu") || Build.HARDWARE.equals("cheets") || Build.BRAND.equals("Android-x86");
+           
+          @@ -450,6 +452,16 @@ public class MediaCodecHelper {
+                   initialized = true;
+               }
+           
+          +    // Amlogic Codec2 HEVC decoders (c2.amlogic.hevc.decoder, seen on S905X5/S905X5M and S905Y4)
+          +    // advertise FEATURE_LowLatency, but with KEY_LOW_LATENCY set they decode every frame and
+          +    // present only a few per second (moonlight-android#1504, #1584). vdec-lowlatency plus
+          +    // vendor.low-latency.enable plays smoothly. HEVC RFI also triggers decoder error storms on
+          +    // them, see decoderSupportsRefFrameInvalidationHevc().
+          +    private static boolean isAmlogicC2HevcDecoder(String decoderName) {
+          +        return decoderName.regionMatches(true, 0, AMLOGIC_C2_HEVC_DECODER_PREFIX, 0,
+          +                AMLOGIC_C2_HEVC_DECODER_PREFIX.length());
+          +    }
+          +
+               private static boolean isDecoderInList(List<String> decoderList, String decoderName) {
+                   if (!initialized) {
+                       throw new IllegalStateException("MediaCodecHelper must be initialized before use");
+          @@ -545,7 +557,11 @@ public class MediaCodecHelper {
+                       safeSet(videoFormat, "vendor.nvidia.disable-output-reorder", 1);
+                       setNewOption = true;
+                   }
+          -        if (tryNumber < 1) {
+          +        if (tryNumber < 1 && isAmlogicC2HevcDecoder(decoderInfo.getName())) {
+          +            // Fall through to vdec-lowlatency and the Amlogic vendor extension below.
+          +            LimeLog.info("Skipping KEY_LOW_LATENCY for Amlogic C2 HEVC decoder");
+          +        }
+          +        else if (tryNumber < 1) {
+                       // Official Android 11+ low latency option (KEY_LOW_LATENCY).
+                       videoFormat.setInteger("low-latency", 1);
+                       setNewOption = true;
+          @@ -786,6 +802,14 @@ public class MediaCodecHelper {
+                   // for some decoders due to the number of references frames being > 1. Old Amlogic
+                   // decoders are known to have this problem.
+                   //
+          +        // The Amlogic C2 HEVC decoder has a worse problem: with RFI on, it hits bursts of about
+          +        // a second of errored frames every few minutes. It also advertises FEATURE_LowLatency,
+          +        // so it must be excluded before the heuristic below.
+          +        if (isAmlogicC2HevcDecoder(decoderInfo.getName())) {
+          +            LimeLog.info("Disabling HEVC RFI for Amlogic C2 HEVC decoder");
+          +            return false;
+          +        }
+          +
+                   // If the decoder supports FEATURE_LowLatency or any vendor low latency option,
+                   // we will use that as an indication that it can handle HEVC RFI without excessively
+                   // buffering frames.
+          diff --git a/app/src/main/java/com/limelight/preferences/TvDefaults.java b/app/src/main/java/com/limelight/preferences/TvDefaults.java
+          new file mode 100644
+          index 0000000..1160d9a
+          --- /dev/null
+          +++ b/app/src/main/java/com/limelight/preferences/TvDefaults.java
+          @@ -0,0 +1,40 @@
+          +package com.limelight.preferences;
+          +
+          +import android.content.Context;
+          +import android.content.SharedPreferences;
+          +import android.content.pm.PackageManager;
+          +
+          +/**
+          + * Sets 1080p60 at 50 Mbps the first time the app runs on a TV box.
+          + * Settings the user has already chosen are never changed.
+          + */
+          +public final class TvDefaults {
+          +    static final String APPLIED_KEY = "tv_defaults_applied";
+          +    static final String RESOLUTION = "1920x1080";
+          +    static final String FPS = "60";
+          +    static final int BITRATE_KBPS = 50000;
+          +
+          +    private TvDefaults() {}
+          +
+          +    public static void applyOnce(Context context, SharedPreferences prefs) {
+          +        PackageManager pm = context.getPackageManager();
+          +        if (!pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+          +                && !pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)) {
+          +            return;
+          +        }
+          +        if (prefs.getBoolean(APPLIED_KEY, false)) {
+          +            return;
+          +        }
+          +
+          +        SharedPreferences.Editor editor = prefs.edit().putBoolean(APPLIED_KEY, true);
+          +        boolean untouched = !prefs.contains(PreferenceConfiguration.RESOLUTION_PREF_STRING)
+          +                && !prefs.contains(PreferenceConfiguration.FPS_PREF_STRING)
+          +                && !prefs.contains(PreferenceConfiguration.BITRATE_PREF_STRING);
+          +        if (untouched) {
+          +            editor.putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, RESOLUTION)
+          +                    .putString(PreferenceConfiguration.FPS_PREF_STRING, FPS)
+          +                    .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, BITRATE_KBPS);
+          +        }
+          +        editor.apply();
+          +    }
+          +}
+          END_OF_PATCH
+          git apply --ignore-whitespace --verbose ../onn.patch
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Reusing the signing key lets new builds install over old ones.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: onn-signing-key
+
+      - name: Create signing key if needed
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair \
+            -keystore ~/.android/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Install Android tools
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" "platforms;android-36" "ndk;27.0.12077973"
+
+      - name: Build
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleNonRoot_gameRelease
+
+      - name: Publish APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: onn-${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          mkdir apks
+          find src/app/build/outputs/apk -name '*armeabi-v7a*.apk' -exec cp {} apks/artemis-onn-32bit.apk \;
+          find src/app/build/outputs/apk -name '*arm64-v8a*.apk' -exec cp {} apks/artemis-onn-64bit.apk \;
+          ls -lh apks
+          gh release create "$TAG" apks/*.apk onn.patch --repo "$GITHUB_REPOSITORY" \
+            --title "Artemis onn build $GITHUB_RUN_NUMBER" \
+            --notes "Test build of Artemis v20.2.6 with the onn HEVC fix and 1080p60 defaults."
