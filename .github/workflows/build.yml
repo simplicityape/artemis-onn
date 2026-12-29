@@ -1,6 +1,7 @@
 # Builds a patched Artemis (Moonlight) APK for onn and other Amlogic TV boxes.
 # Artemis is GPL-3.0: https://github.com/ClassicOldSong/moonlight-android
 # HEVC fix by JustinZeus, from Artemis pull request 603.
+# Frame pacing fix based on github.com/Nun-z/artemis-moonlight-android-hevc-fix.
 name: Build Artemis onn
 
 on:
@@ -26,18 +27,20 @@ jobs:
         run: |
           cat > ../onn.patch <<'END_OF_PATCH'
           diff --git a/app/build.gradle b/app/build.gradle
-          index 3a3494f..f284e4e 100644
+          index 3a3494f..62c5a0e 100644
           --- a/app/build.gradle
           +++ b/app/build.gradle
-          @@ -11,7 +11,7 @@ android {
+          @@ -11,8 +11,8 @@ android {
                    minSdk 21
                    targetSdk 34
            
           -        versionName "20.2.6"
-          +        versionName "20.2.6-onn1"
-                   versionCode = 57
+          -        versionCode = 57
+          +        versionName "20.2.6-onn2"
+          +        versionCode = 58
            
                    // Generate native debug symbols to allow Google Play to symbolicate our native crashes
+                   ndk.debugSymbolLevel = 'FULL'
           @@ -134,10 +134,11 @@ android {
                        // is to please change the applicationId before you publish.
                        //
@@ -75,6 +78,35 @@ jobs:
                    ProfilesManager profilesManager = ProfilesManager.getInstance();
                    if (!profilesManager.load(this)) {
                        Toast.makeText(this, R.string.profile_manager_failed_to_load, Toast.LENGTH_LONG).show();
+          diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+          index b131684..55d570e 100755
+          --- a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+          +++ b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+          @@ -1229,9 +1229,21 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
+           
+                                       if (__last >= 0) {
+                                           long __nowNs = System.nanoTime();
+          -                                if (android.os.Build.VERSION.SDK_INT >= 21) {
+          -                                    releaseWithPolicy(__last, System.nanoTime());} else {
+          -                                    releaseWithPolicy(__last, System.nanoTime());}
+          +                                if (managedMode) {
+          +                                    // Hand the newest frame to the Choreographer so it is shown in step
+          +                                    // with the display. Presenting it here skips vsync pacing, which
+          +                                    // causes stutter, and skips the rendered frame counter. At most one
+          +                                    // frame is ever waiting. Based on work by the "Device Fixes" author in
+          +                                    // github.com/Nun-z/artemis-moonlight-android-hevc-fix (GPL-3.0).
+          +                                    Integer __stale;
+          +                                    while ((__stale = outputBufferQueue.poll()) != null) {
+          +                                        try { videoDecoder.releaseOutputBuffer(__stale, false); } catch (Throwable ignored) {}
+          +                                    }
+          +                                    outputBufferQueue.add(__last);
+          +                                } else {
+          +                                    releaseWithPolicy(__last, System.nanoTime());
+          +                                    activeWindowVideoStats.totalFramesRendered++;
+          +                                }
+           
+                                           // Update decode->present EWMA and decode stats if we have a valid PTS
+                                           if (__lastPtsUs >= 0) {
           diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java b/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java
           index 9af8048..9d95842 100755
           --- a/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java
@@ -224,4 +256,4 @@ jobs:
           ls -lh apks
           gh release create "$TAG" apks/*.apk onn.patch --repo "$GITHUB_REPOSITORY" \
             --title "Artemis onn build $GITHUB_RUN_NUMBER" \
-            --notes "Test build of Artemis v20.2.6 with the onn HEVC fix and 1080p60 defaults."
+            --notes "Test build of Artemis v20.2.6 with the onn HEVC fix, display-paced frames and 1080p60 defaults."
